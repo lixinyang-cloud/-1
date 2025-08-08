@@ -1,0 +1,154 @@
+
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+    <meta charset="UTF-8">
+    <title>Python代码展示</title>
+    <link rel="stylesheet"
+          href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/styles/github.min.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.7.0/highlight.min.js"></script>
+    <script>hljs.highlightAll();</script>
+    <style>
+        body {
+            font-family: Consolas, monospace;
+            background-color: #f0f0f0;
+            padding: 20px;
+        }
+        pre {
+            border-radius: 8px;
+            padding: 15px;
+            background: #272822;
+            color: #f8f8f2;
+            overflow-x: auto;
+            white-space: pre-wrap;
+            word-break: break-word;
+        }
+    </style>
+</head>
+<body>
+    <h1>Python代码展示</h1>
+    <pre><code class="language-python">
+import pandas as pd
+import numpy as np
+from sklearn.svm import SVR
+from sklearn.preprocessing import MinMaxScaler
+from sklearn.model_selection import train_test_split, GridSearchCV, KFold
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
+from sklearn.manifold import TSNE
+import matplotlib.pyplot as plt
+import matplotlib
+
+# 设置中文字体
+matplotlib.rcParams['font.family'] = 'SimHei'
+matplotlib.rcParams['axes.unicode_minus'] = False
+
+# ========== 1. 读取Excel中8个sheet的数据，每个sheet取前10列 ==========
+file_path = "C:\Users\Lenovo\Desktop\天大\最终数据\cell2合并数据.xlsx"
+sheet_indices = list(range(8))
+data_groups = []
+
+for i in sheet_indices:
+    df = pd.read_excel(file_path, sheet_name=i)
+    df = df.iloc[:, :10]
+    df = df.dropna()
+    data_groups.append(df)
+
+# ========== 2. 构建目标域和源域数据集 ==========
+target_data = pd.concat([g.iloc[:40] for g in data_groups[:6]], ignore_index=True)
+source_data = pd.concat(data_groups[6:], ignore_index=True)
+
+# ========== 3. 分离特征与标签 ==========
+X_target, y_target = target_data.iloc[:, :-1].values, target_data.iloc[:, -1].values
+X_source, y_source = source_data.iloc[:, :-1].values, source_data.iloc[:, -1].values
+
+# ========== 4. 特征归一化 ==========
+scaler = MinMaxScaler()
+X_target_scaled = scaler.fit_transform(X_target)
+X_source_scaled = scaler.transform(X_source)
+
+# ========== 5. 计算环境因子（源/目标故障率比） ==========
+failure_threshold = 0.75
+fr_target = np.mean(y_target < failure_threshold) + 1e-6
+fr_source = np.mean(y_source < failure_threshold) + 1e-6
+env_factor = fr_source / fr_target
+
+# ========== 6. 历史样本权重候选值 ==========
+weight_candidates = np.array([0.05, 0.1, 0.2]) / env_factor
+
+# ========== 7. 合并数据用于迁移学习 ==========
+X_combined = np.vstack([X_target_scaled, X_source_scaled])
+y_combined = np.concatenate([y_target, y_source])
+
+# ========== 8. 目标域划分训练/测试 ==========
+X_train_full, X_test, y_train_full, y_test = train_test_split(
+    X_target_scaled, y_target, test_size=0.3, random_state=42)
+
+# ========== 9. 模型调优准备 ==========
+best_score = float('inf')
+best_params = None
+best_model = None
+best_weight = None
+param_grid = {'C': [0.5, 1], 'gamma': [0.5], 'epsilon': [0.05, 0.1]}
+kf = KFold(n_splits=5, shuffle=True, random_state=42)
+
+train_errors = []
+test_errors = []
+weight_list = []
+
+# ========== 10. 遍历历史样本权重并训练 ==========
+for w in weight_candidates:
+    sample_weights = np.concatenate([
+        np.ones(len(X_target_scaled)),
+        np.full(len(X_source_scaled), w)
+    ])
+
+    svr = SVR(kernel='rbf')
+    grid = GridSearchCV(svr, param_grid, cv=kf, scoring='neg_mean_squared_error', n_jobs=-1)
+    grid.fit(X_combined, y_combined, sample_weight=sample_weights)
+
+    model = grid.best_estimator_
+    y_train_pred = model.predict(X_train_full)
+    y_test_pred = model.predict(X_test)
+
+    mse_train = mean_squared_error(y_train_full, y_train_pred)
+    mse_test = mean_squared_error(y_test, y_test_pred)
+
+    train_errors.append(mse_train)
+    test_errors.append(mse_test)
+    weight_list.append(w)
+
+    if mse_train < best_score:
+        best_score = mse_train
+        best_params = grid.best_params_
+        best_model = model
+        best_weight = w
+
+# ========== 11. 测试集预测与评估 ==========
+y_pred = best_model.predict(X_test)
+mse_test = mean_squared_error(y_test, y_pred)
+mae_test = mean_absolute_error(y_test, y_pred)
+r2_test = r2_score(y_test, y_pred)
+
+# ========== 12. 输出模型效果 ==========
+print("✅ 使用迁移学习（仅后2组）+ 简化SVM模型")
+print(f"最优历史样本权重: {best_weight:.4f}")
+print(f"最优SVM参数: {best_params}")
+print(f"测试集 MSE: {mse_test:.4f}")
+print(f"测试集 MAE: {mae_test:.4f}")
+print(f"测试集 R²: {r2_test:.4f}")
+
+# ========== 13. 预测结果可视化 ==========
+plt.figure(figsize=(8, 5))
+plt.plot(y_test, 'b-o', label='真实SOH')
+plt.plot(y_pred, 'r-x', label='迁移学习预测')
+plt.title("迁移学习 + SVM 模型预测结果")
+plt.xlabel("样本序号")
+plt.ylabel("SOH")
+plt.legend()
+plt.grid(True)
+plt.tight_layout()
+plt.savefig("迁移学习_后2组_简化SVM预测.svg", format='svg', dpi=300)
+plt.show()
+</code></pre>
+</body>
+</html>
